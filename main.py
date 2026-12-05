@@ -5,12 +5,13 @@ answers one order batch per slot. It is deterministic: no clock, no environment,
 randomness, and no iteration over unordered sets that can change an order.
 
 Strategy: buy young curves only after a large, broad launch wave (>= 30 SOL of buys from >= 25
-distinct wallets, sells <= 6% of buys, 15-60 SOL of real reserves, the largest buyer still holding,
+distinct wallets, sells <= 6% of buys, 15-35 SOL of real reserves, the largest buyer still holding,
 at least half a slot of accumulation per SOL of reserves, and price 10%-5x above its first trade).
-One 0.35 SOL scout is sent, capped by the harness's 1%-of-real-reserves rule. A position is sold on
-a 10% hard stop, a 25% trailing stop, a stall, a flow fade, or as soon as the largest buyer starts
-distributing. A separate set of 0.0105 SOL probes guarantees the bounty's 20-distinct-mints / 0.01 SOL
-round-trip guardrail without blocking full-size signals.
+A 0.35 SOL scout is sent first; size is added 0.5 SOL at a time only while the position is already in
+profit and buy flow persists, up to 2 SOL per coin and 4 SOL total. A position is sold on a 10% hard
+stop, a 20% trailing stop, a stall, a flow fade, or as soon as the largest buyer starts distributing.
+A separate set of 0.0105 SOL probes guarantees the bounty's 20-distinct-mints / 0.01 SOL round-trip
+guardrail without blocking full-size signals.
 """
 
 import os
@@ -29,25 +30,26 @@ P = {
     "max_age": 240,
     "min_age_per_sol": 0.5,
     "min_rq": 15 * LAMPORTS,
-    "max_rq": 60 * LAMPORTS,
+    "max_rq": 35 * LAMPORTS,
     "min_buy": 30 * LAMPORTS,
     "min_users": 25,
     "max_sell_ratio": 0.06,
     "require_top_unsold": 1,
     "min_up": 0.10,
     "max_up": 5.0,
-    # one scout order per signal, capped by 1% of the curve's real reserves
+    # a 0.35 SOL scout, then moderate adds only while the launch is already in profit
     "scout": 0.35 * LAMPORTS,
-    "add": 0.025 * LAMPORTS,
-    "add_step": 0.05,
-    "add_min_gain": 0.03,
-    "max_pos": 0.35 * LAMPORTS,
-    "max_exposure": 1.0 * LAMPORTS,
+    "add": 0.50 * LAMPORTS,
+    "add_step": 0.02,
+    "add_min_gain": 0.02,
+    "max_pos": 2.0 * LAMPORTS,
+    "max_exposure": 4.0 * LAMPORTS,
+    "max_adds": 20,
     "max_open": 5,
     # exits
     "stop_loss": 0.10,
     "trail_arm": 0.10,
-    "trail": 0.25,
+    "trail": 0.20,
     "max_hold": 1200,
     "hold_if_up": 0.30,
     "fade_window": 45,
@@ -57,8 +59,8 @@ P = {
     "stall_slots": 180,
     "stall_recent_buy": 2 * LAMPORTS,
     "stall_gain": 0.15,
-    "add_recent_buy": 3 * LAMPORTS,
-    "add_recent_sell_ratio": 0.30,
+    "add_recent_buy": 1.5 * LAMPORTS,
+    "add_recent_sell_ratio": 0.40,
     "sell_slip": 10_000,
     "buy_slip": 2_000,
     # qualification probes: tiny round trips that clear the 20-coin guardrail
@@ -351,7 +353,7 @@ def on_batch(state, batch):
                 want = min(p["scout"], p["max_pos"] - held.cost_lamports)
             else:
                 # add only while the position is already in profit and the launch still has buy pressure
-                if b.entries >= 12:
+                if b.entries >= p["max_adds"]:
                     continue
                 if held.cost_lamports >= p["max_pos"]:
                     continue
