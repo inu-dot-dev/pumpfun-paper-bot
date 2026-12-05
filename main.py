@@ -10,10 +10,12 @@ inside a realistic organic range, 15-35 SOL of real reserves, the largest buyer 
 least half a slot of accumulation per SOL of reserves, and price 10%-5x above its first trade).
 A 1.0 SOL scout is sent first; size is added 0.5 SOL at a time only while the position is already in
 profit and recent buy flow persists, up to 3 SOL per coin and 7.5 SOL total. A position is sold on a
-10% hard stop, a 20% trailing stop, an exponentially decayed sell-flow fade with a volume floor, a
-stall, or as soon as the largest buyer starts distributing. A separate set of 0.0105 SOL probes
-guarantees the bounty's 20-distinct-mints / 0.01 SOL round-trip guardrail without blocking full-size
-signals; the two books are counted separately.
+10% hard stop, a 15% trailing stop armed after +40% (25% for high-reserve or high-gain positions), an
+exponentially decayed sell-flow fade with a volume floor, a stall, or top-buyer distribution. When the
+top buyer distributes but overall flow is still healthy, half is sold and the rest is kept for the
+completion run. A separate set of 0.0105 SOL probes guarantees the bounty's 20-distinct-mints /
+0.01 SOL round-trip guardrail without blocking full-size signals; the two books are counted
+separately.
 """
 
 import math
@@ -59,8 +61,13 @@ P = {
     "max_main": 5,
     # exits
     "stop_loss": 0.10,
-    "trail_arm": 0.10,
-    "trail": 0.20,
+    "trail_arm": 0.40,
+    "trail": 0.15,
+    "trail_wide": 0.25,
+    "trail_wide_rq": 50 * LAMPORTS,
+    "trail_wide_gain": 0.50,
+    "top_sell_flow_ratio": 0.70,
+    "partial_frac": 0.5,
     "max_hold": 1200,
     "hold_if_up": 0.30,
     # exponentially decayed flow fade
@@ -111,6 +118,7 @@ class Book:
         "last_price",
         "last_slot",
         "rq",
+        "rt",
         "entries",
         "cool_until",
         "exiting",
@@ -135,6 +143,7 @@ class Book:
         self.first_price = 0.0
         self.last_slot = -1
         self.rq = 0
+        self.rt = 0
         self.entries = 0
         self.cool_until = -1
         self.exiting = False
@@ -215,6 +224,7 @@ def on_batch(state, batch):
     entered = st.setdefault("entered", set())
     qualified = st.setdefault("qualified", set())
     bought = st.setdefault("bought", {})
+    partial_done = st.setdefault("partial_done", set())
     slot = batch["slot"]
 
     def book(m):
@@ -259,6 +269,7 @@ def on_batch(state, batch):
             b.last_price = price
             b.last_slot = slot
             b.rq = int(e["real_quote_reserves"])
+            b.rt = int(e["real_token_reserves"])
             b.tape.append((slot, bool(e["is_buy"]), q))
             if len(b.tape) > 400:
                 del b.tape[: len(b.tape) - 400]
@@ -281,6 +292,7 @@ def on_batch(state, batch):
                     qualified.add(m)
                 bought.pop(m, None)
                 probes.discard(m)
+                partial_done.discard(m)
                 b.cool_until = slot + 120
         elif (
             f["side"] == "buy" and f["status"] != "filled" and m not in state.positions
@@ -327,33 +339,68 @@ def on_batch(state, batch):
             )
         else:
             exit_now = False
+            ema_decay = (
+                math.exp(-(slot - b.ema_slot) / p["tau"])
+                if b.ema_slot >= 0 and slot > b.ema_slot
+                else 1.0
+            )
+            ema_buy = b.ema_buy * ema_decay
+            ema_sell = b.ema_sell * ema_decay
+            fw = p["fade_window"]
+            sb = ss = 0
+            for t in b.tape:
+                if slot - t[0] <= fw:
+                    if t[1]:
+                        sb += t[2]
+                    else:
+                        ss += t[2]
+            trail_now = (
+                p["trail_wide"]
+                if (b.rq >= p["trail_wide_rq"] or gain >= p["trail_wide_gain"])
+                else p["trail"]
+            )
             if gain <= -p["stop_loss"]:
                 exit_now = True
-            elif pk >= cost * (1 + p["trail_arm"]) and value <= pk * (1 - p["trail"]):
+            elif pk >= cost * (1 + p["trail_arm"]) and value <= pk * (1 - trail_now):
                 exit_now = True
             elif held >= p["max_hold"] and gain < p["hold_if_up"]:
                 exit_now = True
             elif b.top_sell >= max(p["top_sell_abs"], p["top_sell_frac"] * b.top_buy):
-                exit_now = True
+                top_flow_bad = (
+                    sb + ss > 0 and ss / (sb + ss) >= p["top_sell_flow_ratio"]
+                )
+                if top_flow_bad or gain <= 0:
+                    exit_now = True
+                elif m not in partial_done and h.token_amount > 1:
+                    part = int(h.token_amount * p["partial_frac"])
+                    if part > 0 and part < h.token_amount:
+                        orders.append(
+                            {
+                                "side": "sell",
+                                "mint": m,
+                                "token_amount": part,
+                                "max_slippage_bps": p["sell_slip"],
+                            }
+                        )
+                        b.exiting = True
+                        partial_done.add(m)
+                        peak[m] = max(
+                            1, value * (h.token_amount - part) // h.token_amount
+                        )
+                        continue
             if not exit_now:
                 if (
-                    b.ema_sell >= p["fade_min_sell"]
-                    and b.ema_buy + b.ema_sell > 0
-                    and b.ema_sell / (b.ema_buy + b.ema_sell) >= p["fade_sell_ratio"]
+                    ema_sell >= p["fade_min_sell"]
+                    and ema_buy + ema_sell > 0
+                    and ema_sell / (ema_buy + ema_sell) >= p["fade_sell_ratio"]
                 ):
                     exit_now = True
-                else:
-                    fw = p["fade_window"]
-                    sb = 0
-                    for t in b.tape:
-                        if slot - t[0] <= fw and t[1]:
-                            sb += t[2]
-                    if (
-                        held >= p["stall_slots"]
-                        and sb < p["stall_recent_buy"]
-                        and gain < p["stall_gain"]
-                    ):
-                        exit_now = True
+                elif (
+                    held >= p["stall_slots"]
+                    and sb < p["stall_recent_buy"]
+                    and gain < p["stall_gain"]
+                ):
+                    exit_now = True
         if exit_now and h.token_amount > 0:
             orders.append(
                 {
@@ -500,6 +547,7 @@ def on_batch(state, batch):
             opened[m] = slot
             peak[m] = 0
             entered.add(m)
+            partial_done.discard(m)
             main_open += 1
             total_open += 1
         opened[m + ":last"] = b.last_price
