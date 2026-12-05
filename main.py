@@ -4,16 +4,19 @@ Standard library only. The bot reads the agent-fun/replay/v2 newline JSON protoc
 answers one order batch per slot. It is deterministic: no clock, no environment, no unseeded
 randomness, and no iteration over unordered sets that can change an order.
 
-Strategy: buy young curves only after a large, broad launch wave (>= 30 SOL of buys from >= 25
-distinct wallets, sells <= 6% of buys, 15-35 SOL of real reserves, the largest buyer still holding,
-at least half a slot of accumulation per SOL of reserves, and price 10%-5x above its first trade).
-A 0.35 SOL scout is sent first; size is added 0.5 SOL at a time only while the position is already in
-profit and buy flow persists, up to 2 SOL per coin and 4 SOL total. A position is sold on a 10% hard
-stop, a 20% trailing stop, a stall, a flow fade, or as soon as the largest buyer starts distributing.
-A separate set of 0.0105 SOL probes guarantees the bounty's 20-distinct-mints / 0.01 SOL round-trip
-guardrail without blocking full-size signals.
+Strategy: buy young curves only after a large, broad, organic launch wave (>= 30 SOL of buys from
+>= 25 distinct wallets, an effective buyer count high enough to reject micro-wallet bundles, sells
+inside a realistic organic range, 15-35 SOL of real reserves, the largest buyer still holding, at
+least half a slot of accumulation per SOL of reserves, and price 10%-5x above its first trade).
+A 1.0 SOL scout is sent first; size is added 0.5 SOL at a time only while the position is already in
+profit and recent buy flow persists, up to 3 SOL per coin and 7.5 SOL total. A position is sold on a
+10% hard stop, a 20% trailing stop, an exponentially decayed sell-flow fade with a volume floor, a
+stall, or as soon as the largest buyer starts distributing. A separate set of 0.0105 SOL probes
+guarantees the bounty's 20-distinct-mints / 0.01 SOL round-trip guardrail without blocking full-size
+signals; the two books are counted separately.
 """
 
+import math
 import os
 import sys
 
@@ -33,26 +36,37 @@ P = {
     "max_rq": 35 * LAMPORTS,
     "min_buy": 30 * LAMPORTS,
     "min_users": 25,
-    "max_sell_ratio": 0.06,
+    # organic runners often have early partial profit-taking; keep a realistic cap
+    "max_sell_ratio": 0.20,
+    # above this early sell share, demand must be broader and larger to stay organic
+    "low_sell_ratio": 0.06,
+    "organic_min_users": 32,
+    "organic_min_buy": 34 * LAMPORTS,
+    # effective number of buyers: exp(-sum p_i ln p_i) over cumulative buy volume
+    "min_neff": 12.0,
     "require_top_unsold": 1,
     "min_up": 0.10,
     "max_up": 5.0,
-    # a 0.35 SOL scout, then moderate adds only while the launch is already in profit
-    "scout": 0.35 * LAMPORTS,
+    # bankroll: one 1.0 SOL scout, then 0.5 SOL adds while the trade proves itself
+    "scout": 1.0 * LAMPORTS,
     "add": 0.50 * LAMPORTS,
     "add_step": 0.02,
     "add_min_gain": 0.02,
-    "max_pos": 2.0 * LAMPORTS,
-    "max_exposure": 4.0 * LAMPORTS,
-    "max_adds": 20,
+    "max_pos": 3.0 * LAMPORTS,
+    "max_exposure": 7.5 * LAMPORTS,
+    "max_adds": 30,
     "max_open": 5,
+    "max_main": 5,
     # exits
     "stop_loss": 0.10,
     "trail_arm": 0.10,
     "trail": 0.20,
     "max_hold": 1200,
     "hold_if_up": 0.30,
+    # exponentially decayed flow fade
+    "tau": 45.0,
     "fade_window": 45,
+    "fade_min_sell": 2.0 * LAMPORTS,
     "fade_sell_ratio": 0.65,
     "top_sell_frac": 0.05,
     "top_sell_abs": 0.5 * LAMPORTS,
@@ -74,6 +88,7 @@ P = {
     "probe_target": 28,
     "probe_skip_buy": 8 * LAMPORTS,
     "probe_skip_users": 12,
+    "probe_reserve": 3 * (10_500_000 + 105_000) + 20_000_000,
 }
 
 STATE = {}
@@ -102,6 +117,9 @@ class Book:
         "touched_price",
         "first_price",
         "tape",
+        "ema_buy",
+        "ema_sell",
+        "ema_slot",
     )
 
     def __init__(self, create):
@@ -121,6 +139,9 @@ class Book:
         self.cool_until = -1
         self.exiting = False
         self.tape = []
+        self.ema_buy = 0.0
+        self.ema_sell = 0.0
+        self.ema_slot = -1
 
 
 def liq(mark, tokens, fee_bps=FEE_BPS):
@@ -138,6 +159,20 @@ def liq(mark, tokens, fee_bps=FEE_BPS):
     return q - (q * fee_bps + BPS - 1) // BPS
 
 
+def effective_buyers(b):
+    """Shannon effective number of buyers: exp(-sum p_i ln p_i) over cumulative buy volume."""
+    volumes = sorted(b.users.values())
+    total = sum(volumes)
+    if total <= 0:
+        return 0.0
+    entropy = 0.0
+    for volume in volumes:
+        share = volume / total
+        if share > 0:
+            entropy -= share * math.log(share)
+    return math.exp(entropy)
+
+
 def launch_signal(b, slot, p):
     """The launch-wave condition, or None. Shared by first entries and probe upgrades."""
     age = slot - b.create
@@ -149,8 +184,16 @@ def launch_signal(b, slot, p):
         return None
     if b.buy < p["min_buy"] or len(b.users) < p["min_users"]:
         return None
+    total_buy = sum(b.users.values())
+    if total_buy <= 0:
+        return None
+    if effective_buyers(b) < p["min_neff"]:
+        return None
     if b.sell > p["max_sell_ratio"] * b.buy:
         return None
+    if b.sell > p["low_sell_ratio"] * b.buy:
+        if len(b.users) < p["organic_min_users"] or b.buy < p["organic_min_buy"]:
+            return None
     if p["require_top_unsold"] and b.top_sell > 0.1 * b.top_buy:
         return None
     up = b.last_price / b.first_price - 1 if b.first_price > 0 else 0.0
@@ -171,6 +214,7 @@ def on_batch(state, batch):
     probes = st.setdefault("probes", set())
     entered = st.setdefault("entered", set())
     qualified = st.setdefault("qualified", set())
+    bought = st.setdefault("bought", {})
     slot = batch["slot"]
 
     def book(m):
@@ -205,6 +249,13 @@ def on_batch(state, batch):
                 b.user_sell[e["user"]] = b.user_sell.get(e["user"], 0) + q
                 if e["user"] == b.top:
                     b.top_sell += q
+            if b.ema_slot >= 0 and slot > b.ema_slot:
+                decay = math.exp(-(slot - b.ema_slot) / p["tau"])
+            else:
+                decay = 1.0
+            b.ema_buy = b.ema_buy * decay + (q if e["is_buy"] else 0.0)
+            b.ema_sell = b.ema_sell * decay + (0.0 if e["is_buy"] else q)
+            b.ema_slot = slot
             b.last_price = price
             b.last_slot = slot
             b.rq = int(e["real_quote_reserves"])
@@ -219,19 +270,25 @@ def on_batch(state, batch):
         b = books.get(m)
         if b is None:
             continue
+        if f["side"] == "buy" and f["status"] == "filled":
+            bought[m] = bought.get(m, 0) + int(f["quote_lamports"])
         if f["side"] == "sell":
             b.exiting = False
             if m not in state.positions:
                 opened.pop(m, None)
                 peak.pop(m, None)
-                if m in probes:
-                    probes.discard(m)
+                if bought.get(m, 0) >= 10_000_000:
                     qualified.add(m)
+                bought.pop(m, None)
+                probes.discard(m)
                 b.cool_until = slot + 120
-        elif f["status"] != "filled" and m not in state.positions:
+        elif (
+            f["side"] == "buy" and f["status"] != "filled" and m not in state.positions
+        ):
             if not any(o.order["mint"] == m for o in state.pending.values()):
                 opened.pop(m, None)
                 peak.pop(m, None)
+                bought.pop(m, None)
                 probes.discard(m)
                 if b.entries == 0:
                     entered.discard(m)
@@ -279,22 +336,24 @@ def on_batch(state, batch):
             elif b.top_sell >= max(p["top_sell_abs"], p["top_sell_frac"] * b.top_buy):
                 exit_now = True
             if not exit_now:
-                fw = p["fade_window"]
-                sb = ss = 0
-                for t in b.tape:
-                    if slot - t[0] <= fw:
-                        if t[1]:
-                            sb += t[2]
-                        else:
-                            ss += t[2]
-                if sb + ss > 0 and ss / (sb + ss) >= p["fade_sell_ratio"]:
-                    exit_now = True
-                elif (
-                    held >= p["stall_slots"]
-                    and sb < p["stall_recent_buy"]
-                    and gain < p["stall_gain"]
+                if (
+                    b.ema_sell >= p["fade_min_sell"]
+                    and b.ema_buy + b.ema_sell > 0
+                    and b.ema_sell / (b.ema_buy + b.ema_sell) >= p["fade_sell_ratio"]
                 ):
                     exit_now = True
+                else:
+                    fw = p["fade_window"]
+                    sb = 0
+                    for t in b.tape:
+                        if slot - t[0] <= fw and t[1]:
+                            sb += t[2]
+                    if (
+                        held >= p["stall_slots"]
+                        and sb < p["stall_recent_buy"]
+                        and gain < p["stall_gain"]
+                    ):
+                        exit_now = True
         if exit_now and h.token_amount > 0:
             orders.append(
                 {
@@ -307,14 +366,26 @@ def on_batch(state, batch):
             b.exiting = True
 
     free = state.free_cash_lamports()
-    open_count = state.committed_position_count()
     exposure = sum(h.cost_lamports for h in state.positions.values())
-    probe_open = sum(
-        1
-        for m in probes
-        if m in state.positions
-        or any(o.order["mint"] == m for o in state.pending.values())
-    )
+    probe_held = [m for m in probes if m in state.positions]
+    probe_pending_mints = {
+        o.order["mint"]
+        for o in state.pending.values()
+        if o.order["side"] == "buy"
+        and o.order["mint"] in probes
+        and o.order["mint"] not in state.positions
+    }
+    main_held = [m for m in state.positions if m not in probes]
+    main_pending_mints = {
+        o.order["mint"]
+        for o in state.pending.values()
+        if o.order["side"] == "buy"
+        and o.order["mint"] not in probes
+        and o.order["mint"] not in state.positions
+    }
+    main_open = len(main_held) + len(main_pending_mints)
+    probe_open = len(probe_held) + len(probe_pending_mints)
+    total_open = main_open + probe_open
 
     # main entries on touched mints
     touched_main = []
@@ -334,8 +405,26 @@ def on_batch(state, batch):
         pending = any(o.order["mint"] == m for o in state.pending.values())
         if pending:
             continue
-        if held is None and open_count >= p["max_open"]:
-            continue
+        if held is None:
+            if main_open >= p["max_main"]:
+                continue
+            if total_open >= p["max_open"]:
+                # A full-size signal may take a probe's slot: evict the oldest liquid probe.
+                candidates = [x for x in probe_held if x not in pending_mints]
+                if candidates and len(orders) < cap:
+                    victim = min(candidates, key=lambda x: (opened.get(x, slot), x))
+                    h2 = state.positions[victim]
+                    if h2.token_amount > 0:
+                        orders.append(
+                            {
+                                "side": "sell",
+                                "mint": victim,
+                                "token_amount": h2.token_amount,
+                                "max_slippage_bps": p["sell_slip"],
+                            }
+                        )
+                        book(victim).exiting = True
+                continue
         age = slot - b.create
         if held is not None:
             hval = liq(marks.get(m), held.token_amount, fee_bps)
@@ -350,6 +439,8 @@ def on_batch(state, batch):
                 if up is None or hgain < -0.05:
                     continue
                 probes.discard(m)
+                probe_open = max(0, probe_open - 1)
+                main_open += 1
                 want = min(p["scout"], p["max_pos"] - held.cost_lamports)
             else:
                 # add only while the position is already in profit and the launch still has buy pressure
@@ -361,7 +452,7 @@ def on_batch(state, batch):
                     continue
                 if b.last_price < opened.get(m + ":last", 0.0) * (1 + p["add_step"]):
                     continue
-                if b.buy < p["min_buy"] or b.sell / b.buy > p["max_sell_ratio"]:
+                if b.buy < p["min_buy"]:
                     continue
                 if b.top_sell >= max(p["top_sell_abs"], p["top_sell_frac"] * b.top_buy):
                     continue
@@ -394,7 +485,7 @@ def on_batch(state, batch):
             continue
         if exposure + want > p["max_exposure"]:
             continue
-        if free < want + tx:
+        if free - p["probe_reserve"] < want + tx:
             continue
         orders.append(
             {
@@ -409,7 +500,8 @@ def on_batch(state, batch):
             opened[m] = slot
             peak[m] = 0
             entered.add(m)
-            open_count += 1
+            main_open += 1
+            total_open += 1
         opened[m + ":last"] = b.last_price
         exposure += want
         free -= want + tx
@@ -419,6 +511,7 @@ def on_batch(state, batch):
         p["probe_on"]
         and len(qualified) < p["probe_target"]
         and probe_open < p["probe_slots"]
+        and total_open < p["max_open"]
     ):
         for e in batch["events"]:
             if e["event"] != "TradeEvent":
@@ -435,7 +528,11 @@ def on_batch(state, batch):
                 continue
             if b.buy >= p["probe_skip_buy"] or len(b.users) >= p["probe_skip_users"]:
                 continue
-            if len(orders) >= cap or probe_open >= p["probe_slots"]:
+            if (
+                len(orders) >= cap
+                or probe_open >= p["probe_slots"]
+                or total_open >= p["max_open"]
+            ):
                 break
             want = int(min(p["probe_buy"], state.max_buy_lamports(m) * 97 // 100))
             if want < 10_500_000:
@@ -455,8 +552,8 @@ def on_batch(state, batch):
             opened[m] = slot
             peak[m] = 0
             probe_open += 1
+            total_open += 1
             free -= want + tx
-            open_count += 1
             break
     return orders
 

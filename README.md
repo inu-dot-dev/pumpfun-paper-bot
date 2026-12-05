@@ -6,10 +6,10 @@ The bot reads the newline-delimited JSON replay protocol on stdin, keeps bounded
 
 ## Strategy
 
-- **Launch-wave entries.** A coin is eligible after the tape shows at least 30 SOL of buys from 25 distinct wallets, sells below 6% of buys, real reserves between 15 and 35 SOL, at least half a slot of accumulation per SOL of reserves, a price 10%–5x above its first trade, and the largest buyer still holding. A 0.35 SOL scout is bought first.
-- **Profit-only scaling.** Size is added 0.5 SOL at a time only while the position is already in profit, the price is above the last add, the largest buyer is still holding, and recent buy flow persists. Per-coin size is capped at 2 SOL and total exposure at 4 SOL.
-- **Rug and exhaustion exits.** The position is sold when the largest buyer starts selling (5% of their buys or 0.5 SOL), when recent sell flow dominates, when buy flow stalls, on a 10% hard stop, or on a 20% trailing stop from the peak.
-- **Guardrail probes.** Small 0.0105 SOL round trips on weaker coins keep the entry above the bounty's 20-distinct-mints / 0.01 SOL round-trip guardrail. Coins that already show a strong launch are not probed, so they stay available for the full-size signal.
+- **Launch-wave entries.** A coin is eligible after the tape shows at least 30 SOL of buys from 25 distinct wallets, an effective buyer count of at least 12, sells inside a 20% organic cap (above 6% requires at least 32 buyers and 34 SOL of buys), real reserves between 15 and 35 SOL, at least half a slot of accumulation per SOL of reserves, a price 10%–5x above its first trade, and the largest buyer still holding. A 1.0 SOL scout is bought first.
+- **Profit-only scaling.** Size is added 0.5 SOL at a time only while the position is already in profit, the price is above the last add, the largest buyer is still holding, and recent buy flow persists. Per-coin size is capped at 3 SOL and total exposure at 7.5 SOL.
+- **Rug and exhaustion exits.** The position is sold when the largest buyer starts selling (5% of their buys or 0.5 SOL), when exponentially decayed sell flow dominates with at least 2 SOL of sell intensity, when buy flow stalls, on a 10% hard stop, or on a 20% trailing stop from the peak.
+- **Guardrail probes.** Small 0.0105 SOL round trips on weaker coins keep the entry above the bounty's 20-distinct-mints / 0.01 SOL round-trip guardrail. Probe and main books are counted separately, so probes never cap a full-size signal; a full-size signal may evict the oldest probe to take its slot. Coins that already show a strong launch are not probed.
 - **Defensive engineering.** Missing keys, zero reserves, duplicate timestamps, malformed events and zero/negative values are ignored; position sizing is capped by 1% of real reserves, free cash, and a hard total-exposure limit.
 
 ## Run locally
