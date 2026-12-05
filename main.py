@@ -6,10 +6,11 @@ randomness, and no iteration over unordered sets that can change an order.
 
 Strategy: buy young curves only after a large, broad launch wave (>= 30 SOL of buys from >= 25
 distinct wallets, sells <= 6% of buys, 15-60 SOL of real reserves, the largest buyer still holding,
-and price 10%-5x above its first trade). One 0.35 SOL scout is sent, capped by the harness's 1%-of-
-real-reserves rule. A position is sold on a 10% hard stop, a 25% trailing stop, a stall, a flow fade,
-or as soon as the largest buyer starts distributing. A separate set of 0.0105 SOL probes guarantees
-the bounty's 20-distinct-mints / 0.01 SOL round-trip guardrail without blocking full-size signals.
+at least half a slot of accumulation per SOL of reserves, and price 10%-5x above its first trade).
+One 0.35 SOL scout is sent, capped by the harness's 1%-of-real-reserves rule. A position is sold on
+a 10% hard stop, a 25% trailing stop, a stall, a flow fade, or as soon as the largest buyer starts
+distributing. A separate set of 0.0105 SOL probes guarantees the bounty's 20-distinct-mints / 0.01 SOL
+round-trip guardrail without blocking full-size signals.
 """
 
 import os
@@ -26,6 +27,7 @@ P = {
     # launch-wave entry
     "min_age": 5,
     "max_age": 240,
+    "min_age_per_sol": 0.5,
     "min_rq": 15 * LAMPORTS,
     "max_rq": 60 * LAMPORTS,
     "min_buy": 30 * LAMPORTS,
@@ -140,6 +142,8 @@ def launch_signal(b, slot, p):
     if age < p["min_age"] or age > p["max_age"]:
         return None
     if b.rq < p["min_rq"] or b.rq >= p["max_rq"]:
+        return None
+    if age < p["min_age_per_sol"] * (b.rq / LAMPORTS):
         return None
     if b.buy < p["min_buy"] or len(b.users) < p["min_users"]:
         return None
